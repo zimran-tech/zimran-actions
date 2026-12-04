@@ -1,0 +1,367 @@
+name: Security
+
+# Reusable security checks for pull requests and pushes, one entry point for
+# every repository:
+# - secret-scan: Gitleaks on the new commits. Fails on a found secret.
+# - dependency-scan: OSV-Scanner on the lockfiles of the checked-out commit.
+#   Report only for now, it never fails.
+# - sbom: CycloneDX SBOM of the source tree, on pushes to the default branch.
+# Callers pin it to the protected security-v1 tag. There are no inputs, so a
+# caller cannot pick older tools or turn a check off. No job needs more than
+# `contents: read`, and none needs a secret.
+# Check runs are named "<caller job> / <job name>". With the caller job called
+# security they are "security / secret-scan", "security / dependency-scan" and
+# "security / sbom". A ruleset has to require "security / secret-scan".
+on:
+  workflow_call:
+
+# Nothing by default, each job asks for what it needs.
+permissions: {}
+
+jobs:
+  # Gitleaks scan of the new commits of a pull request or a push. Nothing here
+  # can be tuned by the caller or by the pull request being scanned:
+  # - there are no inputs, so a caller cannot pick an older Gitleaks or skip rules;
+  # - .gitleaks.toml and .gitleaksignore come from the caller's default branch,
+  #   the copies in the pull request are thrown away;
+  # - inline "gitleaks:allow" comments are ignored, a PR cannot allow its own leak;
+  # - pull request code is only read by Gitleaks, never executed, and Gitleaks runs
+  #   from an image pinned by digest, without network, on a read-only mount.
+  secret-scan:
+    name: secret-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      # A new push to the PR makes the running scan useless. The prefix differs
+      # from the per-repo secret-scan-trusted.yml group, so the two workflows
+      # do not cancel each other in repositories that run both.
+      group: zimran-secret-scan-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: true
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      # Gitleaks v8.30.1. Docker checks the pulled image against this digest.
+      # Older than v8.25 it silently skips [[allowlists]] tables in .gitleaks.toml.
+      GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    steps:
+      - name: Check the event
+        # The commit range below is worked out for these two events only. Any
+        # other caller event, pull_request_target included, fails here instead
+        # of running a scan nobody has checked for that event.
+        run: |
+          case "$EVENT_NAME" in
+            pull_request|push) ;;
+            *)
+              echo "::error::secret-scan supports pull_request and push events, got $EVENT_NAME"
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          # Full history: the range needs the base commit, and the rules are
+          # read from the default branch.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan new commits
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Gitleaks reads .gitleaks.toml and .gitleaksignore from the scanned
+          # directory, which holds the PR's version of the repository. Replace
+          # both with the default branch copies, so a PR cannot loosen the rules
+          # it is checked against.
+          trusted="refs/remotes/origin/$DEFAULT_BRANCH"
+          if ! git rev-parse --verify --quiet "$trusted^{commit}" > /dev/null; then
+            echo "::error::Default branch '$DEFAULT_BRANCH' was not fetched, refusing to scan without its rules"
+            exit 1
+          fi
+          rm -f .gitleaks.toml .gitleaksignore
+          for f in .gitleaks.toml .gitleaksignore; do
+            if git cat-file -e "$trusted:$f" 2> /dev/null; then
+              git show "$trusted:$f" > "$f"
+              echo "Using $f from $DEFAULT_BRANCH"
+            fi
+          done
+
+          # Only commits that are new for this event are scanned: the PR's
+          # commits on top of its base, or the commits of the push. When the old
+          # commit is unknown (first push of a branch, force push) only the
+          # pushed commit is scanned.
+          if git cat-file -e "$BASE_SHA^{commit}" 2> /dev/null; then
+            range="$BASE_SHA..$HEAD_SHA"
+          else
+            echo "::warning::Base commit is not in the history, scanning only $HEAD_SHA"
+            range="$HEAD_SHA^!"
+          fi
+          echo "Scanning $range"
+
+          # A .gitattributes from the PR (or the default branch) marking files
+          # `binary` or `-diff` would make `git log -p` print "Binary files
+          # differ" and gitleaks skip them. $GIT_DIR/info/attributes outranks
+          # every .gitattributes; `!diff` hands each file back to git's own
+          # binary detection.
+          mkdir -p .git/info
+          printf '* !diff\n' > .git/info/attributes
+
+          # --diff-merges=first-parent: `git log -p` shows no diff for merge
+          # commits by default, so a secret living only in a merge resolution
+          # would never be scanned. --redact keeps found secrets out of the job
+          # log, which anyone with read access to the repository can open.
+          docker run --rm --network none --volume "$PWD:/repo:ro" "$GITLEAKS_IMAGE" \
+            git /repo --log-opts="--diff-merges=first-parent $range" --redact=100 --no-banner --ignore-gitleaks-allow
+
+  # OSV-Scanner on the lockfiles of the checked-out commit (the PR head or the
+  # pushed commit), recursively. The result goes to the job summary and to the
+  # security-dependency-scan artifact.
+  # Report only for now: the job never fails, neither on findings nor on a
+  # scanner error, which shows as a warning. Planned next step: fail when a
+  # pull request adds a CRITICAL vulnerability that already has a fixed
+  # version (compared with a scan of the base commit), then require the check.
+  # - The scan needs network: OSV-Scanner sends package names and versions to
+  #   the OSV API (api.osv.dev) and gets the advisories back. No token or
+  #   secret goes into the container, and the repository is mounted read-only.
+  # - Nothing from the repository runs. OSV-Scanner only parses lockfiles;
+  #   transitive resolution (deps.dev, Maven Central, PyPI) and call analysis
+  #   (the Go toolchain in the image, Rust build scripts) are turned off.
+  # - osv-scanner.toml, which can ignore vulnerabilities and packages, is read
+  #   from the default branch only, as the Gitleaks rules are.
+  # - Files matched by .gitignore are scanned too, so a PR cannot hide a
+  #   committed lockfile by ignoring it.
+  dependency-scan:
+    name: dependency-scan
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: zimran-dependency-scan-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: true
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      # OSV-Scanner v2.7.1. Docker checks the pulled image against this digest.
+      OSV_IMAGE: ghcr.io/google/osv-scanner@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: src
+          persist-credentials: false
+
+      # Only the top-level osv-scanner.toml of the default branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.DEFAULT_BRANCH }}
+          path: trusted
+          sparse-checkout: osv-scanner.toml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Scan dependencies
+        id: scan
+        timeout-minutes: 10
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dependency-scan"
+          mkdir -p "$out"
+
+          # --config makes OSV-Scanner use this one file for every directory,
+          # so no osv-scanner.toml from the PR is read, at any depth. Empty when
+          # the default branch has none.
+          : > "$out/osv-scanner.toml"
+          if [ -f trusted/osv-scanner.toml ]; then
+            cp trusted/osv-scanner.toml "$out/osv-scanner.toml"
+            echo "Using osv-scanner.toml from $DEFAULT_BRANCH"
+          fi
+
+          args=(scan source --recursive --no-ignore --no-resolve --no-call-analysis=all
+            --allow-no-lockfiles --all-packages --config=/osv-scanner.toml --format=json)
+
+          # Requirements kept in a requirements/ directory (base.txt, dev.txt)
+          # are not recognised by their name, so they are passed one by one.
+          # Only regular files, and no commas: the flag splits values on them.
+          while IFS= read -r -d '' f; do
+            case "$f" in *,*) continue ;; esac
+            if [ -f "src/$f" ] && [ ! -L "src/$f" ]; then
+              args+=("--lockfile=requirements.txt:/src/$f")
+            fi
+          done < <(git -C src ls-files -z -- ':(glob)**/requirements/*.txt')
+
+          # File and package names in the scanner log come from the PR. Workflow
+          # commands are switched off while it runs, so the log cannot add any.
+          stop="$(uuidgen)"
+          echo "::stop-commands::$stop"
+          rc=0
+          docker run --rm \
+            --volume "$PWD/src:/src:ro" \
+            --volume "$out/osv-scanner.toml:/osv-scanner.toml:ro" \
+            "$OSV_IMAGE" "${args[@]}" /src > "$out/osv-scanner.json" || rc=$?
+          echo "::$stop::"
+
+          # 0: nothing found, 1: vulnerabilities found, anything else: the scan
+          # did not finish (128 no lockfiles, 129 OSV API error, 130 bad config).
+          case "$rc" in
+            0|1) ;;
+            *) echo "::warning::OSV-Scanner exited with $rc, the dependency scan is incomplete" ;;
+          esac
+          echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Write the summary
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          SCAN_EXIT: ${{ steps.scan.outputs.exit-code }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/dependency-scan"
+          mkdir -p "$dir"
+          # Counts by severity, then the 20 most severe findings with their fixed
+          # versions. Severity buckets are the ones of OSV-Scanner's own table:
+          # the highest CVSS score of the advisory group. Names, versions and
+          # paths come from the PR's lockfiles: only plain characters are kept,
+          # so they cannot break the table or add links.
+          cat > "$dir/summary.jq" <<'EOF'
+          def score: try tonumber catch -1;
+          def rating: score as $s
+            | if $s >= 9 then "CRITICAL" elif $s >= 7 then "HIGH"
+              elif $s >= 4 then "MEDIUM" elif $s > 0 then "LOW" else "UNKNOWN" end;
+          def rank: {CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, UNKNOWN: 4}[.];
+          def plain: tostring | gsub("[^A-Za-z0-9._/@:+~^=, -]"; "_") | .[0:100];
+          def code: "`" + plain + "`";
+          def norm: ascii_downcase | gsub("[-_.]+"; "-");
+          def link: .ids[0] | plain | "[\(.)](https://osv.dev/vulnerability/\(.))";
+          def fix:
+            if (.fixed | length) > 0 then .fixed[:3] | map(code) | join(", ")
+            elif .known then "no fix yet" else "see advisory" end;
+          def row:
+            [ .severity + (if .score >= 0 then " \(.score)" else "" end),
+              link + (if .cve and .cve != .ids[0] then " " + (.cve | plain) else "" end),
+              (.pkg | code), (.version | code), fix,
+              (.files[0] | code) + (if (.files | length) > 1 then " +\(.files | length - 1)" else "" end) ]
+            | "| " + join(" | ") + " |";
+          ([.results[].source.path] | unique | length) as $sources
+          | ([.results[].packages[]?.package | [.ecosystem, .name, .version]] | unique | length) as $packages
+          | [ .results[] | (.source.path | sub("^/src/"; "")) as $file
+              | .packages[]? as $p | ($p.package.name // "" | norm) as $name
+              | $p.groups[]? as $g
+              | [ $p.vulnerabilities[]? | select(.id as $i | $g.ids | any(. == $i))
+                  | .affected[]? | select(.package.name // "" | norm == $name) ] as $affected
+              | { file: $file, ids: $g.ids,
+                  pkg: "\($p.package.ecosystem)/\($p.package.name)",
+                  version: ($p.package.version // ""),
+                  cve: ([$g.aliases[]? | select(startswith("CVE-"))] | first),
+                  score: ($g.max_severity // "" | score),
+                  severity: ($g.max_severity // "" | rating),
+                  known: ($affected | length > 0),
+                  fixed: ([$affected[] | .ranges[]? | .events[]? | .fixed // empty] | unique) } ]
+          | group_by([.pkg, .version, .ids]) | map(.[0] + {files: (map(.file) | unique)})
+          | sort_by([(.severity | rank), -.score, .pkg])
+          | . as $found
+          | "Scanned \($sources) dependency files with \($packages) packages:"
+              + " \(length) known vulnerabilities.",
+            "",
+            "| Critical | High | Medium | Low | Unknown |",
+            "|---:|---:|---:|---:|---:|",
+            "| " + (["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+              | map(. as $s | [$found[] | select(.severity == $s)] | length | tostring)
+              | join(" | ")) + " |",
+            if length > 0 then
+              "",
+              "| Severity | Advisory | Package | Version | Fixed in | File |",
+              "|---|---|---|---|---|---|",
+              (.[:20][] | row),
+              if length > 20 then "", "The 20 most severe of \(length) are shown." else empty end
+            else empty end
+          EOF
+          {
+            echo "### Dependency scan (report only)"
+            echo
+            case "$SCAN_EXIT" in
+              0|1) ;;
+              *) echo "> OSV-Scanner did not finish (exit code ${SCAN_EXIT:-none}), see the job log."; echo ;;
+            esac
+            if jq -e '.results | type == "array"' "$dir/osv-scanner.json" > /dev/null 2>&1 &&
+              jq -r -f "$dir/summary.jq" "$dir/osv-scanner.json" > "$dir/summary.md"; then
+              cat "$dir/summary.md"
+            else
+              echo "No readable scan result, see the job log."
+            fi
+            echo
+            echo "Full result: the \`security-dependency-scan\` artifact. Findings do not fail this check yet."
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The first line holds only counts.
+          head -n 1 "$dir/summary.md" 2> /dev/null || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        with:
+          name: security-dependency-scan
+          path: ${{ runner.temp }}/dependency-scan/osv-scanner.json
+          retention-days: 14
+          overwrite: true
+          if-no-files-found: warn
+
+  # CycloneDX SBOM of the source tree of each push to the default branch, kept
+  # 90 days in the security-sbom artifact. Pull requests skip it. Syft only
+  # reads the files: it runs from an image pinned by digest, without network,
+  # on a read-only mount. The job fails only when Syft itself fails.
+  sbom:
+    name: sbom
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      REPOSITORY: ${{ github.repository }}
+      # Syft v1.57.2. Docker checks the pulled image against this digest.
+      SYFT_IMAGE: ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate the SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sbom"
+          mkdir -p "$out"
+          # Syft looks for .syft.yaml in its working directory, /tmp in the
+          # image, so a config file in the repository is not read.
+          docker run --rm --network none --volume "$PWD:/src:ro" \
+            --env SYFT_CHECK_FOR_APP_UPDATE=false \
+            "$SYFT_IMAGE" \
+            scan dir:/src --source-name "$REPOSITORY" --source-version "$GITHUB_SHA" \
+            --output cyclonedx-json > "$out/sbom.cdx.json"
+          jq -e '.bomFormat == "CycloneDX"' "$out/sbom.cdx.json" > /dev/null
+          components="$(jq '.components | length' "$out/sbom.cdx.json")"
+          echo "SBOM with $components components"
+          {
+            echo "### SBOM"
+            echo
+            echo "CycloneDX SBOM of \`$GITHUB_SHA\`: $components components."
+            echo "Kept 90 days in the \`security-sbom\` artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: security-sbom
+          path: ${{ runner.temp }}/sbom/sbom.cdx.json
+          retention-days: 90
+          overwrite: true
+          if-no-files-found: error
