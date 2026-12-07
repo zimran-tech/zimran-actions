@@ -63,7 +63,7 @@ jobs:
 | `dependency-scan` | [OSV-Scanner](https://github.com/google/osv-scanner) on the lockfiles of the pull request head or the pushed commit | Never for now: report only |
 | `sbom` | [Syft](https://github.com/anchore/syft) CycloneDX SBOM of the source tree, on pushes to the default branch | Only when Syft fails |
 
-There are no inputs: callers cannot change tool versions, rules or which checks run. Every job only needs `contents: read` and no secrets. Only `pull_request` and `push` events are supported: on any other event `secret-scan` fails and the other jobs are skipped.
+The only inputs say where to store the SBOM (see [SBOM in S3](#sbom-in-s3)): callers cannot change tool versions, rules or which checks run. No job needs a secret. `secret-scan` and `dependency-scan` set `contents: read` themselves; `sbom` takes the permissions of the caller job, so the caller grants `contents: read`, plus `id-token: write` only when it stores the SBOM in S3. Only `pull_request` and `push` events are supported: on any other event `secret-scan` fails and the other jobs are skipped.
 
 ### Usage
 
@@ -104,6 +104,41 @@ The checks appear as `security / secret-scan`, `security / dependency-scan` and 
 
 - **Default Branch Only:** Each push to the default branch gets a CycloneDX SBOM of its source tree, kept for 90 days as the `security-sbom` artifact. Pull requests skip the job.
 - **Pinned Syft:** The Syft image is pinned by digest and runs without network on a read-only copy of the repository.
+
+### SBOM in S3
+
+Optional, for repositories whose SBOMs are kept past the 90 days of the artifact. With both inputs set, each push to the default branch also writes the SBOM to S3:
+
+```
+s3://<bucket>/github/<repo>/<YYYY>/<MM>/<sha>.cdx.json   # UTC month of the run
+s3://<bucket>/github/<repo>/latest.cdx.json
+```
+
+| Input | Description | Default |
+|-------|-------------|---------|
+| `sbom-aws-role-arn` | IAM role the `sbom` job assumes through GitHub OIDC | `""` (no upload) |
+| `sbom-s3-bucket` | Bucket for the SBOM, owned by the role's account | `""` (no upload) |
+| `sbom-aws-region` | Region of the bucket | `us-east-1` |
+
+Set both or neither: only one of them fails the `sbom` job. The caller job must also grant `id-token: write`:
+
+```yaml
+jobs:
+  security:
+    permissions:
+      contents: read
+      id-token: write  # only the sbom job gets it; the other jobs drop it
+    uses: zimran-tech/zimran-actions/.github/workflows/security.yml@<commit sha>  # security-v1
+    with:
+      sbom-aws-role-arn: arn:aws:iam::123456789012:role/github-sbom-upload
+      sbom-s3-bucket: my-sbom-bucket
+```
+
+- **Caller Grants the Token:** GitHub checks the permissions of every job of a called workflow when the run starts, before any `if:`. If the `sbom` job asked for `id-token: write` itself, every caller that grants only `contents: read` would fail to start, `secret-scan` included. So the job has no permissions block and takes the caller job's. Callers that do not upload keep `contents: read` and see no change; no caller should grant more.
+- **No Stored Keys:** The job gets 15-minute credentials of the role through GitHub OIDC (`aws-actions/configure-aws-credentials`, pinned by SHA), after Syft has run. They are masked, never set as outputs, and removed when the job ends.
+- **Narrow Role:** The role's trust policy should accept only the caller repository, its default branch (`sub`) and this workflow (`job_workflow_ref` = `zimran-tech/zimran-actions/.github/workflows/security.yml@...`), so no other workflow of the repository can use it. The job calls only `s3:PutObject`; with an SSE-KMS bucket the role also needs `kms:GenerateDataKey` on the bucket key. Encryption is the bucket's default: the job sends no encryption headers.
+- **Right Bucket:** Uploads carry `--expected-bucket-owner` with the account of the role, so a bucket of the same name in another account is refused.
+- **Failures Show:** A failed upload fails the `sbom` job. The artifact is uploaded before, so the SBOM is not lost.
 
 ### Releasing
 
