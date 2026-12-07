@@ -6,17 +6,38 @@ name: Security
 # - dependency-scan: OSV-Scanner on the lockfiles of the checked-out commit.
 #   Report only for now, it never fails.
 # - sbom: CycloneDX SBOM of the source tree, on pushes to the default branch.
-# Callers pin it to the protected security-v1 tag. There are no inputs, so a
-# caller cannot pick older tools or turn a check off. No job needs more than
-# `contents: read`, and none needs a secret.
+#   Optionally also stored in S3 (inputs below).
+# Callers pin it to the protected security-v1 tag. The only inputs say where to
+# store the SBOM, so a caller still cannot pick older tools or turn a check
+# off. No job needs a secret.
 # Check runs are named "<caller job> / <job name>". With the caller job called
 # security they are "security / secret-scan", "security / dependency-scan" and
 # "security / sbom". A ruleset has to require "security / secret-scan".
 on:
   workflow_call:
+    inputs:
+      # Optional copy of the SBOM in S3, kept past the 90 days of the artifact.
+      # Set both or neither: only one of them fails the sbom job. Uploading
+      # also needs `id-token: write` on the caller job, see the sbom job.
+      sbom-aws-role-arn:
+        description: IAM role that the sbom job assumes through GitHub OIDC to write the SBOM to S3
+        type: string
+        required: false
+        default: ""
+      sbom-s3-bucket:
+        description: S3 bucket for the SBOM, owned by the account of sbom-aws-role-arn
+        type: string
+        required: false
+        default: ""
+      sbom-aws-region:
+        description: Region of sbom-s3-bucket
+        type: string
+        required: false
+        default: us-east-1
 
-# Nothing by default, each job asks for what it needs.
-permissions: {}
+# No workflow-level permissions. A job without its own permissions block gets
+# the caller job's permissions as they are; only sbom relies on that (see the
+# job). Every other job sets its own and never gets more than it asks for.
 
 jobs:
   # Gitleaks scan of the new commits of a pull request or a push. Nothing here
@@ -318,19 +339,64 @@ jobs:
   # CycloneDX SBOM of the source tree of each push to the default branch, kept
   # 90 days in the security-sbom artifact. Pull requests skip it. Syft only
   # reads the files: it runs from an image pinned by digest, without network,
-  # on a read-only mount. The job fails only when Syft itself fails.
+  # on a read-only mount. The job fails only when Syft itself fails, or when a
+  # configured S3 upload fails.
+  # With sbom-aws-role-arn and sbom-s3-bucket set, the SBOM is also written to
+  #   s3://<bucket>/github/<repo>/<YYYY>/<MM>/<sha>.cdx.json  (UTC month of the run)
+  #   s3://<bucket>/github/<repo>/latest.cdx.json
+  # with 15-minute credentials of the role, got through GitHub OIDC. No AWS
+  # key is stored anywhere. The credentials only exist after Syft has run.
   sbom:
     name: sbom
     if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
+    # No permissions block, on purpose: the job gets the caller job's
+    # permissions. GitHub checks the permissions of every job of a called
+    # workflow when the run starts, before any `if:`. A job asking for
+    # `id-token: write` would stop the whole run, secret-scan included, in
+    # every caller that grants only `contents: read`. So callers set it:
+    # `contents: read` for the checkout, plus `id-token: write` only in callers
+    # that upload. Nothing more: whatever the caller grants, this job has.
     env:
       REPOSITORY: ${{ github.repository }}
       # Syft v1.57.2. Docker checks the pulled image against this digest.
       SYFT_IMAGE: ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+      # Empty unless the caller stores the SBOM in S3. Not named AWS_*, so
+      # neither the AWS CLI nor configure-aws-credentials picks them up.
+      SBOM_ROLE_ARN: ${{ inputs.sbom-aws-role-arn }}
+      SBOM_BUCKET: ${{ inputs.sbom-s3-bucket }}
+      SBOM_REGION: ${{ inputs.sbom-aws-region }}
     steps:
+      # Runs only when an S3 input is set, and before Syft, so a wrong setting
+      # fails at once. Values are checked, never printed.
+      - name: Check the S3 settings
+        id: s3
+        if: inputs.sbom-aws-role-arn != '' || inputs.sbom-s3-bucket != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$SBOM_ROLE_ARN" ] || [ -z "$SBOM_BUCKET" ]; then
+            echo "::error::Set both sbom-aws-role-arn and sbom-s3-bucket to store the SBOM in S3, or neither"
+            exit 1
+          fi
+          role_re='^arn:aws:iam::([0-9]{12}):role/[A-Za-z0-9+=,.@_/-]+$'
+          if ! [[ "$SBOM_ROLE_ARN" =~ $role_re ]]; then
+            echo "::error::sbom-aws-role-arn is not an IAM role ARN"
+            exit 1
+          fi
+          account="${BASH_REMATCH[1]}"
+          if ! [[ "$SBOM_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
+            echo "::error::sbom-s3-bucket is not an S3 bucket name"
+            exit 1
+          fi
+          if ! [[ "$SBOM_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
+            echo "::error::sbom-aws-region is not an AWS region"
+            exit 1
+          fi
+          # The bucket must belong to the role's account, see the upload.
+          echo "account=$account" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -365,3 +431,44 @@ jobs:
           retention-days: 90
           overwrite: true
           if-no-files-found: error
+
+      # The role's trust policy decides who gets in: the repository, its
+      # default branch and this workflow file (job_workflow_ref). The action
+      # exports the credentials to the next steps only, masked, and removes
+      # them in its post step; they are never set as outputs.
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
+        if: steps.s3.outcome == 'success'
+        with:
+          role-to-assume: ${{ inputs.sbom-aws-role-arn }}
+          aws-region: ${{ inputs.sbom-aws-region }}
+          # Shows the run in CloudTrail.
+          role-session-name: sbom-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          retry-max-attempts: 3
+
+      # Two plain PutObject calls, the only S3 action the role has: no read,
+      # list or delete. Encryption is the bucket's default. --expected-bucket-owner
+      # refuses a bucket of the same name in another account.
+      - name: Store the SBOM in S3
+        if: steps.s3.outcome == 'success'
+        shell: bash
+        env:
+          BUCKET_OWNER: ${{ steps.s3.outputs.account }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/sbom/sbom.cdx.json"
+          prefix="github/${REPOSITORY#*/}"
+          dated="$prefix/$(date -u +%Y/%m)/$GITHUB_SHA.cdx.json"
+          for key in "$dated" "$prefix/latest.cdx.json"; do
+            aws s3api put-object \
+              --region "$SBOM_REGION" \
+              --bucket "$SBOM_BUCKET" \
+              --expected-bucket-owner "$BUCKET_OWNER" \
+              --key "$key" \
+              --body "$file" \
+              --content-type application/vnd.cyclonedx+json \
+              --checksum-algorithm SHA256 \
+              --metadata "git-sha=$GITHUB_SHA,run-id=$GITHUB_RUN_ID" > /dev/null
+            echo "Stored s3://$SBOM_BUCKET/$key"
+          done
+          echo "Stored in S3 as \`s3://$SBOM_BUCKET/$dated\`, copied to \`$prefix/latest.cdx.json\`." >> "$GITHUB_STEP_SUMMARY"
