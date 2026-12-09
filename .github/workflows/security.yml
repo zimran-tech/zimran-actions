@@ -7,12 +7,16 @@ name: Security
 #   Report only for now, it never fails.
 # - sbom: CycloneDX SBOM of the source tree, on pushes to the default branch.
 #   Optionally also stored in S3 (inputs below).
-# Callers pin it to the protected security-v1 tag. The only inputs say where to
-# store the SBOM, so a caller still cannot pick older tools or turn a check
-# off. No job needs a secret.
+# - image-secret-scan: builds the repository's image and runs Trivy's secret
+#   scanner on it, on pull requests and pushes to the default branch. Fails on
+#   a CRITICAL or HIGH finding unless IMAGE_SECRET_SCAN_MODE says otherwise.
+# Callers pin it by commit. The inputs only say where to store the SBOM and
+# which role pulls base images, so a caller still cannot pick older tools or
+# turn a check off (IMAGE_SECRET_SCAN_MODE is a repository or organization
+# variable, set by admins). No job needs a secret.
 # Check runs are named "<caller job> / <job name>". With the caller job called
-# security they are "security / secret-scan", "security / dependency-scan" and
-# "security / sbom". A ruleset has to require "security / secret-scan".
+# security they are "security / secret-scan", "security / dependency-scan",
+# "security / sbom" and "security / image-secret-scan". A ruleset has to require "security / secret-scan".
 on:
   workflow_call:
     inputs:
@@ -31,6 +35,18 @@ on:
         default: ""
       sbom-aws-region:
         description: Region of sbom-s3-bucket
+        type: string
+        required: false
+        default: us-east-1
+      # Optional role for pulling base images from a private ECR in
+      # image-secret-scan. Needs `id-token: write` on the caller job.
+      image-scan-aws-role-arn:
+        description: IAM role that image-secret-scan assumes through GitHub OIDC to pull base images from ECR
+        type: string
+        required: false
+        default: ""
+      image-scan-aws-region:
+        description: Region of that ECR registry
         type: string
         required: false
         default: us-east-1
@@ -335,6 +351,280 @@ jobs:
           retention-days: 14
           overwrite: true
           if-no-files-found: warn
+
+  # Secret scan of the container image the repository builds, on pull requests
+  # and on pushes to the default branch. The image is built from the checked-out
+  # commit the way the deploy workflows build it, saved to a tarball, and Trivy
+  # reads only that tarball: every layer and the image config (ENV, build
+  # history), where ARG and ENV values of the build show up.
+  # Callers set nothing; everything that may change later is outside this file,
+  # so no caller has to move its pin for it:
+  # - Dockerfiles are found in the repository: docker/Dockerfile and Dockerfile
+  #   with the root as context; if neither exists, each tracked <dir>/Dockerfile
+  #   with <dir> as context. No Dockerfile: nothing to scan, the job passes.
+  # - IMAGE_SECRET_SCAN_MODE, a repository or organization variable: enforce
+  #   (the default) fails on a CRITICAL or HIGH finding, report never fails,
+  #   off skips the job.
+  # - trivy-secret.yaml (custom or allowed rules) and .trivyignore.yaml (accepted
+  #   findings) come from the default branch only, so a pull request cannot
+  #   allow its own leak.
+  # Found values never reach the log, the summary or the artifact: only the
+  # rule, the severity, the file and the line. Trivy masks the value in its own
+  # output too, and the raw result is deleted after it is read.
+  # Building runs the pull request's Dockerfile, as any CI build does: the job
+  # has only `contents: read`, no secret and no cloud credentials, and the build
+  # gets no build args. Trivy runs from an image pinned by digest, without
+  # network, on a read-only mount. The build log and the file names come from
+  # the pull request, so workflow commands are off while they are printed.
+  # A Dockerfile that does not build here (it needs build args, say) is not
+  # scanned: the job warns and names it in the summary instead of failing.
+  image-secret-scan:
+    name: image-secret-scan
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # No permissions block, as in sbom: the job gets the caller job's
+    # permissions. Callers grant `contents: read`, plus `id-token: write` when
+    # they pass image-scan-aws-role-arn. A job asking for id-token itself would
+    # stop the whole run, secret-scan included, in callers that don't grant it.
+    concurrency:
+      group: zimran-image-secret-scan-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: true
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      SCAN_MODE: ${{ vars.IMAGE_SECRET_SCAN_MODE }}
+      # Not named AWS_*, so the AWS CLI doesn't pick them up.
+      SCAN_ROLE_ARN: ${{ inputs.image-scan-aws-role-arn }}
+      SCAN_REGION: ${{ inputs.image-scan-aws-region }}
+      # Trivy v0.76.2, multi-arch index. Docker checks the pulled image against
+      # this digest. Releases of 2026-03 (v0.69.4 and the trivy-action and
+      # setup-trivy tags) were compromised; this pin is from 2026-11.
+      TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: src
+          persist-credentials: false
+
+      # Only the two Trivy files of the default branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.DEFAULT_BRANCH }}
+          path: trusted
+          sparse-checkout: |
+            trivy-secret.yaml
+            .trivyignore.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # Base images live in a private ECR (FROM <account>.dkr.ecr.<region>.amazonaws.com/base/...).
+      # With image-scan-aws-role-arn set, the job logs Docker in to that
+      # registry with 15-minute credentials of a role that can only pull base
+      # images. Without the input, or without id-token in the caller, the build
+      # runs without the login and a Dockerfile that needs it is reported as
+      # not built.
+      - name: Check the ECR settings
+        id: ecr
+        if: inputs.image-scan-aws-role-arn != ''
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          role_re='^arn:aws:iam::([0-9]{12}):role/[A-Za-z0-9+=,.@_/-]+$'
+          if ! [[ "$SCAN_ROLE_ARN" =~ $role_re ]]; then
+            echo "::warning::image-scan-aws-role-arn is not an IAM role ARN, building without the ECR login"
+            exit 1
+          fi
+          account="${BASH_REMATCH[1]}"
+          if ! [[ "$SCAN_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
+            echo "::warning::image-scan-aws-region is not an AWS region, building without the ECR login"
+            exit 1
+          fi
+          echo "registry=$account.dkr.ecr.$SCAN_REGION.amazonaws.com" >> "$GITHUB_OUTPUT"
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
+        id: aws
+        if: steps.ecr.outcome == 'success'
+        continue-on-error: true
+        with:
+          role-to-assume: ${{ inputs.image-scan-aws-role-arn }}
+          aws-region: ${{ inputs.image-scan-aws-region }}
+          role-session-name: image-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          retry-max-attempts: 3
+
+      - name: Log in to ECR
+        if: steps.aws.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "$SCAN_REGION" |
+            docker login --username AWS --password-stdin "$REGISTRY" > /dev/null
+          echo "Logged in to $REGISTRY"
+
+      - name: Build and scan the image
+        shell: bash
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/image-secret-scan"
+          rm -rf "$out"
+          mkdir -p "$out/cfg"
+          summary="$out/summary.md"
+          findings="$out/findings.tsv"
+          : > "$findings"
+
+          mode="${SCAN_MODE:-enforce}"
+          case "$mode" in
+            enforce|report) ;;
+            off)
+              echo "IMAGE_SECRET_SCAN_MODE is off, the image is not scanned"
+              printf '### Image secret scan\n\nOff (IMAGE_SECRET_SCAN_MODE=off).\n' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            *)
+              echo "::warning::IMAGE_SECRET_SCAN_MODE has an unknown value, using enforce"
+              mode=enforce
+              ;;
+          esac
+
+          trivy_args=()
+          if [ -f trusted/trivy-secret.yaml ]; then
+            cp trusted/trivy-secret.yaml "$out/cfg/trivy-secret.yaml"
+            trivy_args+=(--secret-config /cfg/trivy-secret.yaml)
+            echo "Using trivy-secret.yaml from $DEFAULT_BRANCH"
+          fi
+          if [ -f trusted/.trivyignore.yaml ]; then
+            cp trusted/.trivyignore.yaml "$out/cfg/.trivyignore.yaml"
+            trivy_args+=(--ignorefile /cfg/.trivyignore.yaml)
+            echo "Using .trivyignore.yaml from $DEFAULT_BRANCH"
+          fi
+
+          # Dockerfile|context pairs, paths relative to src. Only tracked regular
+          # files with plain names, so a path cannot become a docker option.
+          plain='^[A-Za-z0-9._][A-Za-z0-9._/-]*$'
+          tracked() {
+            git -C src ls-files --error-unmatch -- "$1" > /dev/null 2>&1 &&
+              [ -f "src/$1" ] && [ ! -L "src/$1" ]
+          }
+          targets=()
+          for f in docker/Dockerfile Dockerfile; do
+            if tracked "$f"; then targets+=("$f|."); fi
+          done
+          if [ "${#targets[@]}" -eq 0 ]; then
+            while IFS= read -r -d '' f; do
+              case "$f" in */*/*) continue ;; esac
+              if ! [[ "$f" =~ $plain ]] || [[ "$f" == *..* ]] || ! tracked "$f"; then continue; fi
+              targets+=("$f|${f%/Dockerfile}")
+            done < <(git -C src ls-files -z -- '*/Dockerfile')
+          fi
+          if [ "${#targets[@]}" -eq 0 ]; then
+            echo "No Dockerfile in the repository, nothing to scan"
+            printf '### Image secret scan\n\nNo Dockerfile in the repository, nothing to scan.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          stop="$(uuidgen)"
+          not_built=()
+          scanned=()
+          i=0
+          for t in "${targets[@]}"; do
+            i=$((i + 1))
+            dockerfile="${t%%|*}"
+            context="${t#*|}"
+            tag="image-secret-scan:$i"
+            echo "Building $dockerfile (context $context)"
+            echo "::stop-commands::$stop"
+            rc=0
+            DOCKER_BUILDKIT=1 docker build --pull --progress=plain \
+              --file "src/$dockerfile" --tag "$tag" "src/$context" > "$out/build-$i.log" 2>&1 || rc=$?
+            tail -n 40 "$out/build-$i.log"
+            echo "::$stop::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::warning::$dockerfile did not build here (exit $rc), its image is not scanned"
+              not_built+=("$dockerfile")
+              continue
+            fi
+
+            docker save "$tag" -o "$out/image-$i.tar"
+            docker image rm -f "$tag" > /dev/null
+            rc=0
+            docker run --rm --network none \
+              --volume "$out/image-$i.tar:/image.tar:ro" \
+              --volume "$out/cfg:/cfg:ro" \
+              "$TRIVY_IMAGE" image --input /image.tar \
+                --scanners secret --image-config-scanners secret \
+                --skip-version-check --offline-scan --cache-dir /tmp/trivy \
+                --format json --quiet ${trivy_args[@]+"${trivy_args[@]}"} > "$out/raw-$i.json" || rc=$?
+            rm -f "$out/image-$i.tar"
+            if [ "$rc" -ne 0 ] || ! jq -e 'type == "object"' "$out/raw-$i.json" > /dev/null 2>&1; then
+              rm -f "$out/raw-$i.json"
+              echo "::error::Trivy could not scan the image of $dockerfile (exit $rc)"
+              exit 1
+            fi
+            # Rule, severity, file and line only; the masked match and code
+            # lines are dropped here and the raw result is deleted.
+            jq -r --arg df "$dockerfile" '
+              def plain: tostring | gsub("[^A-Za-z0-9._/@:+~=, -]"; "_") | .[0:160];
+              .Results[]? | (.Target // "") as $t | .Secrets[]?
+              | [$df, (.Severity // "UNKNOWN"), (.RuleID // "" | plain),
+                 (if $t == "/image.tar" then "image config (ENV, history)" else ($t | plain) end),
+                 (.StartLine // 0 | tostring)]
+              | @tsv' "$out/raw-$i.json" >> "$findings"
+            rm -f "$out/raw-$i.json"
+            scanned+=("$dockerfile")
+          done
+
+          if [ -n "$REGISTRY" ]; then docker logout "$REGISTRY" > /dev/null 2>&1 || true; fi
+
+          total="$(wc -l < "$findings" | tr -d ' ')"
+          blocking="$(awk -F'\t' '$2 == "CRITICAL" || $2 == "HIGH"' "$findings" | wc -l | tr -d ' ')"
+          {
+            echo "### Image secret scan ($mode)"
+            echo
+            echo "Scanned: ${scanned[*]:-none}. Findings: $total, of them CRITICAL or HIGH: $blocking."
+            if [ "${#not_built[@]}" -gt 0 ]; then
+              echo
+              echo "Not scanned, did not build here: ${not_built[*]}."
+            fi
+            if [ "$total" -gt 0 ]; then
+              echo
+              echo "| Dockerfile | Severity | Rule | File in the image | Line |"
+              echo "|---|---|---|---|---|"
+              sort -t$'\t' -k2,2 "$findings" | head -n 50 | awk -F'\t' '{printf "| `%s` | %s | `%s` | `%s` | %s |\n", $1, $2, $3, $4, $5}'
+              echo
+              echo "Values are not shown. Remove the file or value from the image (.dockerignore, the build), then rotate it."
+              echo "A false positive is accepted in .trivyignore.yaml on the default branch."
+            fi
+          } > "$summary"
+          echo "::stop-commands::$stop"
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          cat "$summary"
+          echo "::$stop::"
+
+          if [ "$blocking" -gt 0 ] && [ "$mode" = enforce ]; then
+            echo "::error::$blocking CRITICAL or HIGH secret finding(s) in the image, see the job summary"
+            exit 1
+          fi
+          if [ "$total" -gt 0 ]; then
+            echo "::warning::$total secret finding(s) in the image, see the job summary"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        with:
+          name: security-image-secret-scan
+          path: ${{ runner.temp }}/image-secret-scan/findings.tsv
+          retention-days: 14
+          overwrite: true
+          if-no-files-found: ignore
 
   # CycloneDX SBOM of the source tree of each push to the default branch, kept
   # 90 days in the security-sbom artifact. Pull requests skip it. Syft only
