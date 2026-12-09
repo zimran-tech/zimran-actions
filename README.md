@@ -62,6 +62,7 @@ jobs:
 | `secret-scan` | [Gitleaks](https://github.com/gitleaks/gitleaks) on the new commits of a pull request or a push | When it finds a secret |
 | `dependency-scan` | [OSV-Scanner](https://github.com/google/osv-scanner) on the lockfiles of the pull request head or the pushed commit | Never for now: report only |
 | `sbom` | [Syft](https://github.com/anchore/syft) CycloneDX SBOM of the source tree, on pushes to the default branch | Only when Syft fails |
+| `image-secret-scan` | Builds the repository's image and runs the [Trivy](https://github.com/aquasecurity/trivy) secret scanner on its layers and config, on pull requests and pushes to the default branch | On a CRITICAL or HIGH finding (see `IMAGE_SECRET_SCAN_MODE`) |
 
 The only inputs say where to store the SBOM (see [SBOM in S3](#sbom-in-s3)): callers cannot change tool versions, rules or which checks run. No job needs a secret. `secret-scan` and `dependency-scan` set `contents: read` themselves; `sbom` takes the permissions of the caller job, so the caller grants `contents: read`, plus `id-token: write` only when it stores the SBOM in S3. Only `pull_request` and `push` events are supported: on any other event `secret-scan` fails and the other jobs are skipped.
 
@@ -83,7 +84,7 @@ jobs:
     uses: zimran-tech/zimran-actions/.github/workflows/security.yml@<commit sha>  # security-v1
 ```
 
-The checks appear as `security / secret-scan`, `security / dependency-scan` and `security / sbom` (caller job / called job). Require `security / secret-scan` in a ruleset to block merging when a secret is found. Renaming the caller job changes the check names.
+The checks appear as `security / secret-scan`, `security / dependency-scan`, `security / sbom` and `security / image-secret-scan` (caller job / called job). Require `security / secret-scan` in a ruleset to block merging when a secret is found. Renaming the caller job changes the check names.
 
 ### Secret Scan
 
@@ -139,6 +140,28 @@ jobs:
 - **Narrow Role:** The role's trust policy should accept only the caller repository, its default branch (`sub`) and this workflow (`job_workflow_ref` = `zimran-tech/zimran-actions/.github/workflows/security.yml@...`), so no other workflow of the repository can use it. The job calls only `s3:PutObject`; with an SSE-KMS bucket the role also needs `kms:GenerateDataKey` on the bucket key. Encryption is the bucket's default: the job sends no encryption headers.
 - **Right Bucket:** Uploads carry `--expected-bucket-owner` with the account of the role, so a bucket of the same name in another account is refused.
 - **Failures Show:** A failed upload fails the `sbom` job. The artifact is uploaded before, so the SBOM is not lost.
+
+### Image Secret Scan
+
+- **What Is Scanned:** the image the repository builds. Dockerfiles are found in the repository: `docker/Dockerfile` and `Dockerfile` with the repository root as context, as the deploy workflows build them; if neither exists, each tracked `<dir>/Dockerfile` with `<dir>` as context. No Dockerfile: nothing to scan, the job passes.
+- **How:** the image is built from the checked-out commit without build args or secrets, saved to a tarball, and Trivy, pinned by digest, reads the tarball without network: every layer plus the image config (ENV, build history).
+- **Platform:** the image is built for the platform the repository deploys: the first `platforms: linux/...` (or `--platform linux/...`) in its workflows, otherwise the runner's. When that differs from the runner (`linux/arm64` on x86 runners), QEMU is installed first (`tonistiigi/binfmt`, pinned by digest), as the deploy workflows do with `docker/setup-qemu-action`. Base images published for one architecture only still resolve.
+- **Values Stay Hidden:** the log, the job summary and the `security-image-secret-scan` artifact show the rule, severity, file and line only.
+- **Mode:** the repository or organization variable `IMAGE_SECRET_SCAN_MODE`: `enforce` (default) fails on a CRITICAL or HIGH finding, `report` never fails, `off` skips the job. Changing it needs no new pin.
+- **Exceptions:** `.trivyignore.yaml` and `trivy-secret.yaml` are read from the default branch only, so a pull request cannot allow its own leak.
+- **Private Base Images:** with `image-scan-aws-role-arn` set (and `id-token: write` on the caller job), the job logs Docker in to that account's ECR with 15-minute credentials before building. The role should only pull the base image repositories and trust only this workflow (`job_workflow_ref`). A Dockerfile that does not build here is reported as not scanned, with a warning.
+
+```yaml
+permissions:
+  contents: read
+  id-token: write  # only sbom and image-secret-scan get it; the other jobs drop it
+
+jobs:
+  security:
+    uses: zimran-tech/zimran-actions/.github/workflows/security.yml@<commit sha>  # security-v1
+    with:
+      image-scan-aws-role-arn: arn:aws:iam::123456789012:role/github-image-scan-pull
+```
 
 ### Releasing
 
