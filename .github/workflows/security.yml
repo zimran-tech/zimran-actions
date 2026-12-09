@@ -401,6 +401,11 @@ jobs:
       # this digest. Releases of 2026-03 (v0.69.4 and the trivy-action and
       # setup-trivy tags) were compromised; this pin is from 2026-11.
       TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+      # QEMU installer, for building an image of another architecture than the
+      # runner's (most deploy workflows build linux/arm64 on x86 runners).
+      # tonistiigi/binfmt:latest of 2026-12-09, multi-arch index: the image
+      # docker/setup-qemu-action installs by default, pinned here by digest.
+      BINFMT_IMAGE: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -530,6 +535,28 @@ jobs:
             exit 0
           fi
 
+          # Build for the platform the repository deploys, so base images that
+          # exist for one architecture only still resolve. Taken from the first
+          # `platforms: linux/...` (or `--platform linux/...`) in its workflows;
+          # none found: the runner's own. QEMU is installed when they differ.
+          platform="$(cat src/.github/workflows/*.yml src/.github/workflows/*.yaml 2> /dev/null |
+            grep -o -E '(platforms:[[:space:]]*|--platform[= ])linux/(amd64|arm64)' |
+            grep -o -E 'linux/(amd64|arm64)' | head -n 1 || true)"
+          case "$(docker info --format '{{.Architecture}}')" in
+            x86_64 | amd64) host_platform=linux/amd64 ;;
+            aarch64 | arm64) host_platform=linux/arm64 ;;
+            *) host_platform=unknown ;;
+          esac
+          platform_args=()
+          if [ -n "$platform" ]; then
+            platform_args=(--platform "$platform")
+            if [ "$platform" != "$host_platform" ]; then
+              echo "Installing QEMU for $platform (runner: $host_platform)"
+              docker run --rm --privileged "$BINFMT_IMAGE" --install "${platform#linux/}" > /dev/null
+            fi
+          fi
+          echo "Build platform: ${platform:-$host_platform (runner default)}"
+
           stop="$(uuidgen)"
           not_built=()
           scanned=()
@@ -542,7 +569,7 @@ jobs:
             echo "Building $dockerfile (context $context)"
             echo "::stop-commands::$stop"
             rc=0
-            DOCKER_BUILDKIT=1 docker build --pull --progress=plain \
+            DOCKER_BUILDKIT=1 docker build --pull --progress=plain ${platform_args[@]+"${platform_args[@]}"} \
               --file "src/$dockerfile" --tag "$tag" "src/$context" > "$out/build-$i.log" 2>&1 || rc=$?
             tail -n 40 "$out/build-$i.log"
             echo "::$stop::"
@@ -581,14 +608,14 @@ jobs:
             scanned+=("$dockerfile")
           done
 
-          if [ -n "$REGISTRY" ]; then docker logout "$REGISTRY" > /dev/null 2>&1 || true; fi
+          if [ -n "${REGISTRY:-}" ]; then docker logout "$REGISTRY" > /dev/null 2>&1 || true; fi
 
           total="$(wc -l < "$findings" | tr -d ' ')"
           blocking="$(awk -F'\t' '$2 == "CRITICAL" || $2 == "HIGH"' "$findings" | wc -l | tr -d ' ')"
           {
             echo "### Image secret scan ($mode)"
             echo
-            echo "Scanned: ${scanned[*]:-none}. Findings: $total, of them CRITICAL or HIGH: $blocking."
+            echo "Scanned: ${scanned[*]:-none} (built for ${platform:-$host_platform}). Findings: $total, of them CRITICAL or HIGH: $blocking."
             if [ "${#not_built[@]}" -gt 0 ]; then
               echo
               echo "Not scanned, did not build here: ${not_built[*]}."

@@ -145,6 +145,7 @@ jobs:
 
 - **What Is Scanned:** the image the repository builds. Dockerfiles are found in the repository: `docker/Dockerfile` and `Dockerfile` with the repository root as context, as the deploy workflows build them; if neither exists, each tracked `<dir>/Dockerfile` with `<dir>` as context. No Dockerfile: nothing to scan, the job passes.
 - **How:** the image is built from the checked-out commit without build args or secrets, saved to a tarball, and Trivy, pinned by digest, reads the tarball without network: every layer plus the image config (ENV, build history).
+- **Platform:** the image is built for the platform the repository deploys: the first `platforms: linux/...` (or `--platform linux/...`) in its workflows, otherwise the runner's. When that differs from the runner (`linux/arm64` on x86 runners), QEMU is installed first (`tonistiigi/binfmt`, pinned by digest), as the deploy workflows do with `docker/setup-qemu-action`. Base images published for one architecture only still resolve.
 - **Values Stay Hidden:** the log, the job summary and the `security-image-secret-scan` artifact show the rule, severity, file and line only.
 - **Mode:** the repository or organization variable `IMAGE_SECRET_SCAN_MODE`: `enforce` (default) fails on a CRITICAL or HIGH finding, `report` never fails, `off` skips the job. Changing it needs no new pin.
 - **Exceptions:** `.trivyignore.yaml` and `trivy-secret.yaml` are read from the default branch only, so a pull request cannot allow its own leak.
